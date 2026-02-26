@@ -1,0 +1,262 @@
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <random>
+#include <thread>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+using namespace std;
+
+using Clock = chrono::high_resolution_clock;
+
+// Проверка, что массив отсортирован
+static inline bool is_sorted_non_decreasing(const vector<int>& a) {
+    for (size_t i = 1; i < a.size(); ++i)
+        if (a[i - 1] > a[i]) return false;
+    return true;
+}
+
+// QuickSort
+
+static int partition_hoare(vector<int>& a, int lo, int hi) {
+    // Опорный элемент — середина диапазона
+    int pivot = a[lo + (hi - lo) / 2];
+
+    int i = lo - 1;
+    int j = hi + 1;
+
+    while (true) {
+        do { ++i; } while (a[i] < pivot);
+        do { --j; } while (a[j] > pivot);
+
+        if (i >= j) return j;
+        swap(a[i], a[j]);
+    }
+}
+
+static void quicksort_seq(vector<int>& a, int lo, int hi) {
+    if (lo >= hi) return;
+
+    int p = partition_hoare(a, lo, hi);
+    quicksort_seq(a, lo, p);
+    quicksort_seq(a, p + 1, hi);
+}
+
+// MergeSort
+
+static void merge_ranges(vector<int>& a, vector<int>& tmp, int l, int m, int r) {
+    int i = l;
+    int j = m + 1;
+    int k = l;
+
+    while (i <= m && j <= r) {
+        if (a[i] <= a[j]) tmp[k++] = a[i++];
+        else              tmp[k++] = a[j++];
+    }
+
+    while (i <= m) tmp[k++] = a[i++];
+    while (j <= r) tmp[k++] = a[j++];
+
+    for (int t = l; t <= r; ++t)
+        a[t] = tmp[t];
+}
+
+static void mergesort_seq_impl(vector<int>& a, vector<int>& tmp, int l, int r) {
+    if (l >= r) return;
+
+    int m = l + (r - l) / 2;
+    mergesort_seq_impl(a, tmp, l, m);
+    mergesort_seq_impl(a, tmp, m + 1, r);
+    merge_ranges(a, tmp, l, m, r);
+}
+
+static void mergesort_seq(vector<int>& a) {
+    if (a.empty()) return;
+    vector<int> tmp(a.size());
+    mergesort_seq_impl(a, tmp, 0, (int)a.size() - 1);
+}
+
+// MergeSort (OpenMP)
+
+static void mergesort_omp_impl(vector<int>& a, vector<int>& tmp,
+    int l, int r,
+    int depth_left,
+    int cutoff_n) {
+    if (l >= r) return;
+
+    int n = r - l + 1;
+
+    // cutoff применяем ТОЛЬКО когда глубина параллелизма исчерпана
+    if (depth_left <= 0 && n <= cutoff_n) {
+        mergesort_seq_impl(a, tmp, l, r);
+        return;
+    }
+
+    int m = l + (r - l) / 2;
+
+#ifdef _OPENMP
+    if (depth_left > 0) {
+#pragma omp parallel sections
+        {
+#pragma omp section
+            mergesort_omp_impl(a, tmp, l, m, depth_left - 1, cutoff_n);
+
+#pragma omp section
+            mergesort_omp_impl(a, tmp, m + 1, r, depth_left - 1, cutoff_n);
+        }
+    }
+    else
+#endif
+    {
+        mergesort_omp_impl(a, tmp, l, m, 0, cutoff_n);
+        mergesort_omp_impl(a, tmp, m + 1, r, 0, cutoff_n);
+    }
+
+    merge_ranges(a, tmp, l, m, r);
+}
+
+static void mergesort_openmp(vector<int>& a, int max_threads = 0) {
+    if (a.empty()) return;
+    vector<int> tmp(a.size());
+
+#ifdef _OPENMP
+    if (max_threads > 0)
+        omp_set_num_threads(max_threads);
+
+    int threads = omp_get_max_threads();
+#else
+    int threads = 1;
+#endif
+
+    // depth ~ log2(threads)
+    int depth_left = 0;
+    while ((1 << depth_left) < threads)
+        ++depth_left;
+
+    // "всегда параллельно" если потоков > 1
+    if (threads > 1) depth_left = max(depth_left, 1);
+
+    int cutoff_n = 1 << 14; // 16384
+
+    mergesort_omp_impl(a, tmp, 0, (int)a.size() - 1, depth_left, cutoff_n);
+}
+
+//QuickSort (std::thread)
+
+static void quicksort_thread_impl(vector<int>& a,
+    int lo, int hi,
+    int depth_left,
+    int cutoff_n) {
+    if (lo >= hi) return;
+
+    // cutoff применяем ТОЛЬКО когда глубина параллелизма исчерпана
+    if (depth_left <= 0 && (hi - lo + 1) <= cutoff_n) {
+        quicksort_seq(a, lo, hi);
+        return;
+    }
+
+    int p = partition_hoare(a, lo, hi);
+
+    if (depth_left > 0) {
+        thread t([&a, lo, p, depth_left, cutoff_n]() {
+            quicksort_thread_impl(a, lo, p, depth_left - 1, cutoff_n);
+            });
+
+        quicksort_thread_impl(a, p + 1, hi, depth_left - 1, cutoff_n);
+
+        t.join();
+    }
+    else {
+        quicksort_thread_impl(a, lo, p, 0, cutoff_n);
+        quicksort_thread_impl(a, p + 1, hi, 0, cutoff_n);
+    }
+}
+
+static void quicksort_threads(vector<int>& a, int max_threads = 0) {
+    if (a.empty()) return;
+
+    unsigned hw = thread::hardware_concurrency();
+    int threads = (max_threads > 0) ? max_threads : (hw ? (int)hw : 4);
+
+    int depth_left = 0;
+    while ((1 << depth_left) < threads)
+        ++depth_left;
+
+    // "всегда параллельно" если потоков > 1
+    if (threads > 1) depth_left = max(depth_left, 1);
+
+    int cutoff_n = 1 << 13; // 8192
+
+    quicksort_thread_impl(a, 0, (int)a.size() - 1, depth_left, cutoff_n);
+}
+
+template <class F>
+static double bench_ms(const char* name, vector<int> data, F&& f) {
+    auto t0 = Clock::now();
+    f(data);
+    auto t1 = Clock::now();
+
+    if (!is_sorted_non_decreasing(data)) {
+        cerr << "ERROR: " << name << " produced unsorted output\n";
+        exit(1);
+    }
+
+    double ms = chrono::duration<double, milli>(t1 - t0).count();
+    cout << name << ": " << ms << " ms\n";
+    return ms;
+}
+
+int main(int argc, char** argv) {
+
+    setlocale(LC_ALL, "rus");
+    size_t n = 100'000;
+    if (argc >= 2)
+        n = (size_t)stoull(argv[1]);
+
+    mt19937 rng(12345);
+    uniform_int_distribution<int> dist(0, 1'000'000'000);
+
+    vector<int> base(n);
+    for (size_t i = 0; i < n; ++i)
+        base[i] = dist(rng);
+
+#ifdef _OPENMP
+    cout << "OpenMP enabled. max_threads=" << omp_get_max_threads() << "\n";
+#else
+    cout << "OpenMP NOT enabled\n";
+#endif
+
+    cout << "hardware_concurrency=" << thread::hardware_concurrency() << "\n";
+    cout << "n=" << n << "\n\n";
+
+    // QuickSort
+    bench_ms("Быстрая сортировка", base, [](vector<int>& a) {
+        if (!a.empty())
+            quicksort_seq(a, 0, (int)a.size() - 1);
+        });
+
+    // QuickSort (thread)
+    bench_ms("Быстрая сортировка (thread)", base, [](vector<int>& a) {
+        quicksort_threads(a);
+        });
+
+    // MergeSort 
+    bench_ms("Сортировка слиянием", base, [](vector<int>& a) {
+        mergesort_seq(a);
+        });
+
+    // MergeSort (OpenMP)
+    bench_ms("Сортировка слиянием (OpenMP)", base, [](vector<int>& a) {
+        mergesort_openmp(a);
+        });
+
+    
+
+    return 0;
+}
